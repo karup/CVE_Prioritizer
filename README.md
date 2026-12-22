@@ -96,6 +96,11 @@ This approach categorizes vulnerabilities into five priority levels, allowing yo
 | Priority 3   | CVEs in the Upper Left Quadrant  |
 | Priority 4   | CVEs in the Lower Left Quadrant  |
 
+**Note:** When a CVE has no CVSS v3.x score, the tool falls back to its CVSS 4.0
+score instead of reporting it as unscored (roughly 2.5% of CVEs are affected).
+Use `--cvss-version 4` to prefer CVSS 4.0 and to read the exploit-maturity (E:A)
+component, which only CVSS 4.0 vectors carry.
+
 
 Below is a modified version of FIRST's recommendation after applying our own approach.
 

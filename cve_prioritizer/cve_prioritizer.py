@@ -9,7 +9,7 @@ __status__ = "Production"
 import fade
 import json
 import os
-import re
+import sys
 import threading
 import time
 from threading import Semaphore
@@ -19,10 +19,24 @@ from dotenv import load_dotenv
 from datetime import datetime, timezone
 
 from scripts.constants import LOGO, SIMPLE_HEADER, VERBOSE_HEADER
-from scripts.helpers import epss_batch_prefetch, parse_report, update_env_file, worker
+from scripts.helpers import epss_batch_prefetch, is_valid_cve, normalize_cve_list, parse_report, update_env_file, worker
 
 load_dotenv()
 Throttle_msg = ''
+
+
+def _reconfigure_streams():
+    """
+    Windows consoles default to cp1252, which crashes on the logo's block
+    characters once output is redirected; degrade to replacement chars instead.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
 
 
 # argparse setup
@@ -50,6 +64,8 @@ Throttle_msg = ''
 @click.option('--cvss-version', type=int, default=3, help='Preferred CVSS version (3 or 4)')
 def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, set_api, vulncheck, vulncheck_kev,
          json_file, nessus, openvas, report, cvss_version, cvelistv5, cvelist_path):
+
+    _reconfigure_streams()
 
     # Global Arguments
     color_enabled = not no_color
@@ -81,19 +97,19 @@ def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, s
         header = VERBOSE_HEADER
 
     if cve:
-        cve_list.append(cve)
+        cve_list = normalize_cve_list([cve])
     elif list:
-        cve_list = list.split(',')
+        cve_list = normalize_cve_list(list.split(','))
     elif file:
         if nessus:
-            cve_list = parse_report(file, 'nessus')
+            cve_list = normalize_cve_list(parse_report(file, 'nessus'))
         elif openvas:
-            cve_list = parse_report(file, 'openvas')
+            cve_list = normalize_cve_list(parse_report(file, 'openvas'))
         else:
-            cve_list = [line.rstrip() for line in file]
+            cve_list = normalize_cve_list(line for line in file)
 
     if not api and not os.getenv('NIST_API') and not vulncheck and not cvelistv5:
-        if len(cve_list) > 75:
+        if len(cve_list) > 5:
             throttle_msg = 'Large number of CVEs detected, requests will be throttle to avoid API issues'
             faded_text = fade.greenblue(LOGO)
             click.echo(faded_text + throttle_msg + '\n' +
@@ -109,16 +125,19 @@ def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, s
 
     if output:
         output.write("cve_id,priority,epss,epss_percentile,cvss,cvss_version,cvss_severity,kev,ransomware,exploited,kev_source,cpe,vendor,"
-                     "product,vector" + "\n")
+                     "product,vector,status,reason" + "\n")
 
     results = []
+    invalid_count = 0
 
     # One batched EPSS lookup per 100 CVEs, instead of one request per worker thread
     epss_batch_prefetch(cve_list)
 
     for cve in cve_list:
         throttle = 1
-        if len(cve_list) > 75 and not os.getenv('NIST_API') and not api and not vulncheck:
+        # NVD allows 5 requests per 30 s without a key, so throttle at 6 s once
+        # a keyless run grows past that; at 5 or fewer keep the 1 s spacing.
+        if len(cve_list) > 5 and not os.getenv('NIST_API') and not api and not vulncheck:
             throttle = 6
         if (vulncheck or vulncheck_kev) and (os.getenv('VULNCHECK_API') or api):
             throttle = 0.25
@@ -127,11 +146,12 @@ def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, s
             exit()
         elif cvelistv5:
             throttle = 0.1
-        if not re.match(r'(CVE|cve-\d{4}-\d+$)', cve):
+        if not is_valid_cve(cve):
+            invalid_count += 1
             click.echo(f'{cve} Error: CVEs should be provided in the standard format CVE-0000-0000*')
         else:
             sem.acquire()
-            t = threading.Thread(target=worker, args=(cve.upper().strip(), cvss_threshold, epss_threshold, verbose,
+            t = threading.Thread(target=worker, args=(cve, cvss_threshold, epss_threshold, verbose,
                                                       sem, color_enabled, cvss_version, output, api, vulncheck,
                                                       vulncheck_kev, results, cvelistv5, cvelist_path))
             threads.append(t)
@@ -142,12 +162,16 @@ def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, s
         t.join()
 
     if json_file:
+        scored = sum(1 for r in results if r['priority'] != 'Unscored')
         metadata = {
             'generator': 'CVE Prioritizer',
             'generation_date': datetime.now(timezone.utc).isoformat(),
             'total_cves': len(cve_list),
             'cvss_threshold': cvss_threshold,
             'epss_threshold': epss_threshold,
+            'scored': scored,
+            'unscored': len(results) - scored,
+            'invalid': invalid_count,
         }
         output_data = {
             'metadata': metadata,
@@ -159,12 +183,16 @@ def main(api, cve, epss, file, cvss, output, threads, verbose, list, no_color, s
     if report:
         from scripts.report_generator import generate_report
 
+        scored = sum(1 for r in results if r['priority'] != 'Unscored')
         metadata = {
             'generator': 'CVE Prioritizer',
             'generation_date': datetime.now(timezone.utc).isoformat(),
             'total_cves': len(cve_list),
             'cvss_threshold': cvss_threshold,
             'epss_threshold': epss_threshold,
+            'scored': scored,
+            'unscored': len(results) - scored,
+            'invalid': invalid_count,
         }
         output_data = {
             'metadata': metadata,

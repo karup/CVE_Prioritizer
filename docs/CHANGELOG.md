@@ -10,6 +10,31 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 <small>[Compare with latest](https://github.com/TURROKS/CVE_Prioritizer/compare/v1.10.1...HEAD)</small>
 
+### Added
+
+- The HTML report shows N/A for missing CVSS and EPSS, heads the group "Unscored" (not "Priority Unscored"), and shows the scored and unscored counts.
+- `prioritize` reasons show EPSS as a percentage (for example "CVSS 9.8 meets 6.0, but EPSS 3.1% is below 20%").
+
+### Fixed
+
+- CVSS metrics are now selected by source, type and score instead of first-listed order, so CVEs rated by both NVD and vendors (for example CVE-2020-1472) display the NVD score.
+- KEV-listed CVEs without a CVSS score are no longer dropped silently; they keep their KEV flag and show as Priority 1+.
+- Every valid submitted CVE now produces exactly one result row with a `status` and `reason`; lookups that fail are reported as "Unscored" instead of vanishing. JSON metadata gains `scored`, `unscored` and `invalid`.
+- cvelistV5 mode no longer crashes on records whose metrics lack an `other` field, falls back to ADP container metrics when the CNA container has no CVSS, and reports a missing score as missing instead of 0.
+- All HTTP requests share one helper with a 30 s timeout and bounded retries; NVD rate limiting (403/429) is reported as "rate limited" and suggests an API key, while "check CVE ID or API Key" is reserved for 401/404. VulnCheck 401/403 is no longer retried.
+- Keyless NVD runs throttle at the documented 5-requests-per-30-s pace from the first CVE instead of only after 75 CVEs.
+- CSV output uses the csv module (vendor names with commas are quoted) and concurrent workers write under a lock; the `status` and `reason` columns are appended at the end.
+- Redirected output on Windows no longer crashes on the logo (cp1252).
+- `-l` and `-f` input is stripped, uppercased, de-blanked and deduped keeping order; CVE validation uses the strict format check.
+- API keys no longer leak into the log, console, CSV or JSON: every exception that reaches an output goes through `_safe_error`, which reports only the exception class and HTTP status, never the URL or raw text (VulnCheck URLs carry the key as `?token=`).
+- A KEV catalog download failure no longer loses the KEV flag; the CVE stays Priority 1+ with its CVSS score and only the ransomware detail is dropped.
+- CVEs that carry only a CVSS 4.0 score are no longer reported as Unscored in the default (version 3) mode; the V40 list is now a fallback after V31 and V30.
+- Retry-After now accepts an HTTP date as well as delta seconds, and every retry wait is clamped to 0..60 seconds.
+- A record found without any usable CVSS reports "awaiting analysis" (for Received / Awaiting Analysis / Undergoing Analysis) or "no score", never "ok".
+- A failed CSV write after the console line no longer prints a second line for that CVE.
+- CSV cells for vendor, product or cpe that start with `=`, `+`, `-`, `@`, tab or CR get a leading apostrophe to defuse spreadsheet formulas.
+- `is_attacked` and `select_cvss` treat a null `vectorString` as an empty string instead of raising.
+
 <!-- insertion marker -->
 ## [v1.10.1](https://github.com/TURROKS/CVE_Prioritizer/releases/tag/v1.10.1) - 2025-07-20
 

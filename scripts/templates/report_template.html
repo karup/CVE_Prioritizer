@@ -95,6 +95,14 @@
         <h2>{{ metadata.total_cves }}</h2>
         <p>Total CVEs</p>
     </div>
+    <div class="card">
+        <h2>{{ metadata.scored | default(0) }}</h2>
+        <p>Scored</p>
+    </div>
+    <div class="card">
+        <h2>{{ metadata.unscored | default(0) }}</h2>
+        <p>Unscored</p>
+    </div>
     {% set priorities = {} %}
     {% set kev_total = 0 %}
     {% for cve in cves %}
@@ -106,7 +114,7 @@
     {% for level, count in priorities.items()|sort %}
     <div class="card">
         <h2>{{ count }}</h2>
-        <p>Priority {{ level }}</p>
+        <p>{% if level == "Unscored" %}Unscored{% else %}Priority {{ level }}{% endif %}</p>
     </div>
     {% endfor %}
     <div class="card">
@@ -117,7 +125,7 @@
 
 {% for level, group in cves|groupby("priority") %}
 <div class="section {{ level }}">
-    <h2>Priority {{ level }} ({{ group|length }} CVEs)</h2>
+    <h2>{% if level == "Unscored" %}Unscored{% else %}Priority {{ level }}{% endif %} ({{ group|length }} CVEs)</h2>
     <table>
         <thead>
             <tr>
@@ -136,8 +144,8 @@
             {% for cve in group %}
             <tr>
                 <td>{{ cve.cve_id }}</td>
-                <td>{{ cve.cvss_base_score }}</td>
-                <td>{{ cve.epss }}</td>
+                <td>{{ cve.cvss_base_score if cve.cvss_base_score is not none else "N/A" }}</td>
+                <td>{{ cve.epss if cve.epss is not none else "N/A" }}</td>
                 <td>{{ "%.4f"|format(cve.epss_percentile) if cve.epss_percentile is not none else "N/A" }}</td>
                 <td class="{{ 'kev-true' if cve.kev == 'TRUE' else 'kev-false' }}">
                     {{ '✅' if cve.kev == 'TRUE' else '—' }}

@@ -49,6 +49,9 @@ def test_generate_report_html(tmp_path):
     assert "CVE-2021-44228" in html
     assert "CVE-2020-29127" in html
     assert SAMPLE_DATA["metadata"]["generation_date"] in html
+    # Scored/Unscored summary cards render even when metadata lacks the keys
+    assert "<p>Scored</p>" in html
+    assert "<p>Unscored</p>" in html
 
 
 def test_generate_report_handles_none_percentile(tmp_path):
@@ -57,3 +60,46 @@ def test_generate_report_handles_none_percentile(tmp_path):
     output = tmp_path / "report.html"
     generate_report(SAMPLE_DATA, output_path=str(output), format="html")
     assert "N/A" in output.read_text()
+
+
+def test_generate_report_unscored_row_and_counts(tmp_path):
+    # A record with no CVSS and no EPSS: N/A cells, an "Unscored" group head
+    # (not "Priority Unscored"), and the scored/unscored counts from metadata.
+    data = {
+        "metadata": {
+            "generator": "CVE Prioritizer",
+            "generation_date": "2026-08-19T00:00:00+00:00",
+            "total_cves": 2,
+            "cvss_threshold": 6.0,
+            "epss_threshold": 0.2,
+            "scored": 1,
+            "unscored": 1,
+        },
+        "cves": [
+            dict(SAMPLE_DATA["cves"][0]),
+            {
+                "cve_id": "CVE-2025-99999",
+                "priority": "Unscored",
+                "epss": None,
+                "epss_percentile": None,
+                "cvss_base_score": None,
+                "cvss_version": "",
+                "cvss_severity": "",
+                "kev": "FALSE",
+                "kev_source": "CISA",
+                "cpe": "",
+                "vector": "",
+            },
+        ],
+    }
+    output = tmp_path / "report.html"
+    generate_report(data, output_path=str(output), format="html")
+    html = output.read_text()
+
+    assert "Priority Unscored" not in html
+    assert "Unscored (1 CVEs)" in html
+    assert "<td>N/A</td>" in html  # missing CVSS and EPSS render as N/A
+    assert "<p>Scored</p>" in html
+    # The counts themselves come from metadata: one scored card, one unscored
+    assert "<h2>1</h2>\n        <p>Scored</p>" in html
+    assert "<h2>1</h2>\n        <p>Unscored</p>" in html
