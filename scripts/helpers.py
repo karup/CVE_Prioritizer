@@ -821,8 +821,8 @@ def parse_cpe(cpe_str):
     parts = cpe_str.split(':')
 
     # Extracting vendor, product, and version
-    vendor = parts[3] if len(parts) > 2 else None
-    product = parts[4] if len(parts) > 3 else None
+    vendor = parts[3] if len(parts) > 3 else None
+    product = parts[4] if len(parts) > 4 else None
 
     return vendor, product
 

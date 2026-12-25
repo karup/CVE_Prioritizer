@@ -39,6 +39,12 @@ def test_parse_cpe_empty_placeholder():
     assert product == ""
 
 
+def test_parse_cpe_cut_short_does_not_raise():
+    assert parse_cpe("cpe:2.3:a:microsoft") == ("microsoft", None)
+    assert parse_cpe("cpe:2.3:a") == (None, None)
+    assert parse_cpe("") == (None, None)
+
+
 # ---------------------------------------------------------------------------
 # truncate_string
 # ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `-l` and `-f` input is stripped, uppercased, de-blanked and deduped keeping order; CVE validation uses the strict format check.
 - API keys no longer leak into the log, console, CSV or JSON: every exception that reaches an output goes through `_safe_error`, which reports only the exception class and HTTP status, never the URL or raw text (VulnCheck URLs carry the key as `?token=`).
 - A KEV catalog download failure no longer loses the KEV flag; the CVE stays Priority 1+ with its CVSS score and only the ransomware detail is dropped.
+- The HTML report is written as UTF-8, so `--report html` no longer fails on Windows; a CPE string cut short no longer raises.
 - CVEs that carry only a CVSS 4.0 score are no longer reported as Unscored in the default (version 3) mode; the V40 list is now a fallback after V31 and V30.
 - Retry-After now accepts an HTTP date as well as delta seconds, and every retry wait is clamped to 0..60 seconds.
 - A record found without any usable CVSS reports "awaiting analysis" (for Received / Awaiting Analysis / Undergoing Analysis) or "no score", never "ok".
