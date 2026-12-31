@@ -150,6 +150,22 @@ def _format_percent(value):
     return text + "%"
 
 
+def priority_for(exploited, attacked, cvss, epss, cvss_threshold=6.0, epss_threshold=0.2):
+    """
+    Return the priority of one CVE: "P1+", "P1", "P2", "P3" or "P4".
+
+    exploited: the CVE is in a known exploited vulnerabilities catalog
+    attacked: its CVSS 4.0 vector says it is being attacked (E:A)
+    A score equal to its threshold counts as reaching it. A missing score raises TypeError,
+    unless one of the first two already decides.
+    """
+    if exploited or attacked:
+        return "P1+"
+    if cvss >= cvss_threshold:
+        return "P1" if epss >= epss_threshold else "P2"
+    return "P3" if epss >= epss_threshold else "P4"
+
+
 def prioritize(kev, attacked, cvss_score, epss, cvss_threshold=6.0, epss_threshold=0.2):
     """
     Return (priority, reason) for one CVE.
@@ -178,15 +194,11 @@ def prioritize(kev, attacked, cvss_score, epss, cvss_threshold=6.0, epss_thresho
             missing.append("EPSS")
         return "Unscored", " and ".join(missing) + " score missing"
 
-    cvss_meets = cvss_score >= cvss_threshold
-    epss_meets = epss >= epss_threshold
-    epss_text = _format_percent(epss)
-    threshold_text = _format_percent(epss_threshold)
-
-    if cvss_meets and epss_meets:
-        return "P1", f"CVSS {cvss_score} meets {cvss_threshold} and EPSS {epss_text} meets {threshold_text}"
-    if cvss_meets:
-        return "P2", f"CVSS {cvss_score} meets {cvss_threshold}, but EPSS {epss_text} is below {threshold_text}"
-    if epss_meets:
-        return "P3", f"CVSS {cvss_score} is below {cvss_threshold}, but EPSS {epss_text} meets {threshold_text}"
-    return "P4", f"CVSS {cvss_score} is below {cvss_threshold} and EPSS {epss_text} is below {threshold_text}"
+    priority = priority_for(False, False, cvss_score, epss, cvss_threshold, epss_threshold)
+    cvss_meets = priority in ("P1", "P2")
+    epss_meets = priority in ("P1", "P3")
+    joint = " and " if cvss_meets == epss_meets else ", but "
+    return priority, (
+        f"CVSS {cvss_score} {'meets' if cvss_meets else 'is below'} {cvss_threshold}{joint}"
+        f"EPSS {_format_percent(epss)} {'meets' if epss_meets else 'is below'} {_format_percent(epss_threshold)}"
+    )
