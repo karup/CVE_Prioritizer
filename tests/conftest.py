@@ -17,8 +17,11 @@ def reset_kev_catalog():
 
     _get_kev_catalog memoises the catalog in a module-level global, so without
     this a test that populates it would leave later tests reading that copy
-    instead of their own stub.
+    instead of their own stub. The EPSS batch cache is process-wide too, for
+    the same reason.
     """
     helpers._kev_catalog = None
+    helpers._epss_cache = {}
     yield
     helpers._kev_catalog = None
+    helpers._epss_cache = {}

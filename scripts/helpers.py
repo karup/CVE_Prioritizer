@@ -6,16 +6,22 @@ __version__ = "1.10.2"
 __maintainer__ = "Mario Rojas"
 __status__ = "Production"
 
+import csv
+import email.utils
 import json
 import logging
 import os
 import re
 import threading
+import time
+from datetime import datetime, timezone
+
 import requests
 import click
 from dotenv import load_dotenv
 from termcolor import colored
 from scripts.constants import EPSS_URL, NIST_BASE_URL, VULNCHECK_BASE_URL, VULNCHECK_KEV_BASE_URL, CISA_KEV_URL, CVELIST_RAW_BASE
+from scripts.scoring import is_attacked, prioritize, select_cvss
 import xml.etree.ElementTree as ET
 
 load_dotenv()
@@ -48,7 +54,7 @@ def _get_kev_catalog():
     if _kev_catalog is None:
         with _kev_catalog_lock:
             if _kev_catalog is None:
-                kev_data = requests.get(CISA_KEV_URL)
+                kev_data = _http_get(CISA_KEV_URL)
                 kev_data.raise_for_status()
                 _kev_catalog = {entry.get('cveID'): entry
                                 for entry in kev_data.json().get('vulnerabilities', [])}
@@ -60,6 +66,108 @@ def _get_kev_catalog():
 # query around 1.4 KB - well under the roughly 2 KB point past which the API stops
 # returning rows and answers "status": "OK" with "total": 0 instead of erroring.
 EPSS_BATCH_SIZE = 100
+
+# One GET helper for every outbound request: a 30 s timeout and bounded retries on
+# transient failures. Wait Retry-After when the server gives one, else 6, 12, 24 s.
+HTTP_TIMEOUT = 30
+RETRY_STATUS_CODES = (403, 429, 500, 502, 503, 504)
+RETRY_WAITS = (6, 12, 24)
+
+# Module-level indirection so tests can swap in a no-op sleep
+_sleep = time.sleep
+
+# Concurrent workers share one output file; serialize the CSV writes
+_csv_lock = threading.Lock()
+
+# Cells that start with one of these make spreadsheets run them as formulas
+_CSV_INJECTION_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_error(exc):
+    """
+    Describe an exception without leaking secrets.
+
+    The raw text of requests exceptions carries the full URL, and VulnCheck
+    URLs hold the API key as ?token=..., so only the exception class and, for
+    HTTP errors, the status code ever reach the log, console, CSV or JSON.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is not None:
+        return f"{type(exc).__name__} (HTTP {status})"
+    return type(exc).__name__
+
+
+def _csv_safe_cell(value):
+    """Prefix spreadsheet-formula triggers with an apostrophe (CSV injection)."""
+    text = "" if value is None else str(value)
+    if text.startswith(_CSV_INJECTION_PREFIXES):
+        return "'" + text
+    return text
+
+
+def _http_get(url, retry_statuses=RETRY_STATUS_CODES, **kwargs):
+    """
+    GET with a timeout and bounded retries, used by every request in this module.
+
+    Retries up to len(RETRY_WAITS) + 1 attempts on the statuses in retry_statuses
+    and on connection errors and timeouts. Callers that must not retry auth
+    problems (VulnCheck's 401/403 mean a bad key, not a busy server) pass a
+    retry_statuses list without them. The final response is returned even when
+    its status is still retryable, so callers decide via raise_for_status().
+    """
+    kwargs.setdefault("timeout", HTTP_TIMEOUT)
+    attempts = len(RETRY_WAITS) + 1
+
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt == attempts:
+                raise
+            _sleep(RETRY_WAITS[attempt - 1])
+            continue
+
+        if response.status_code not in retry_statuses:
+            return response
+        if attempt == attempts:
+            return response
+
+        wait = _retry_after_seconds(response)
+        if wait is None:
+            wait = RETRY_WAITS[attempt - 1]
+        # No wait may exceed a minute, however the server phrases it
+        _sleep(min(60, max(0, wait)))
+
+    raise requests.exceptions.RequestException(f"GET {url} exhausted its retries")
+
+
+def _retry_after_seconds(response):
+    """
+    Parse a Retry-After header into whole seconds, or None when absent/invalid.
+
+    Accepts both forms: delta seconds ("120") and an HTTP date ("Wed, 21 Oct
+    2026 07:28:00 GMT"). The 0..60 clamp happens in _http_get so every wait
+    path is covered.
+    """
+    try:
+        value = response.headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if value is None:
+        return None
+    value = str(value).strip()
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int((parsed - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
 
 # Populated by epss_batch_prefetch before any worker thread starts, read-only thereafter
 _epss_cache = {}
@@ -79,7 +187,7 @@ def epss_batch_prefetch(cve_ids):
     for start in range(0, len(ids), EPSS_BATCH_SIZE):
         batch = ids[start:start + EPSS_BATCH_SIZE]
         try:
-            epss_response = requests.get(EPSS_URL, params={"cve": ",".join(batch)})
+            epss_response = _http_get(EPSS_URL, params={"cve": ",".join(batch)})
             epss_response.raise_for_status()
 
             for entry in epss_response.json().get("data", []):
@@ -89,7 +197,7 @@ def epss_batch_prefetch(cve_ids):
                     _epss_cache[cve.upper().strip()] = {"epss": float(entry.get("epss")),
                                                         "percentile": float(entry.get("percentile"))}
         except (requests.exceptions.RequestException, ValueError, TypeError) as batch_err:
-            logger.warning(f"EPSS batch lookup failed, falling back to per-CVE requests: {batch_err}")
+            logger.warning(f"EPSS batch lookup failed, falling back to per-CVE requests: {_safe_error(batch_err)}")
 
 
 # Collect EPSS Scores
@@ -103,7 +211,7 @@ def epss_check(cve_id):
 
     try:
         epss_url = EPSS_URL + f"?cve={cve_id}"
-        epss_response = requests.get(epss_url)
+        epss_response = _http_get(epss_url)
         epss_response.raise_for_status()
 
         response_data = epss_response.json()
@@ -117,8 +225,8 @@ def epss_check(cve_id):
             click.echo(f"{cve_id:<18}Not Found in EPSS.")
             return {"epss": None, "percentile": None}
     except requests.exceptions.HTTPError as http_err:
-        logger.error(f"{cve_id} - HTTP error occurred: {http_err}")
-        click.echo(f"HTTP error occurred: {http_err}")
+        logger.error(f"{cve_id} - HTTP error occurred: {_safe_error(http_err)}")
+        click.echo(f"HTTP error occurred: {_safe_error(http_err)}")
     except requests.exceptions.ConnectionError:
         logger.error(f"{cve_id} - Unable to connect to EPSS, check your Internet connection or try again")
         click.echo("Unable to connect to EPSS, check your Internet connection or try again")
@@ -126,13 +234,30 @@ def epss_check(cve_id):
         logger.error(f"{cve_id} - The request to EPSS timed out")
         click.echo("The request to EPSS timed out")
     except requests.exceptions.RequestException as req_err:
-        logger.error(f"{cve_id} - An error occurred: {req_err}")
-        click.echo(f"An error occurred: {req_err}")
+        logger.error(f"{cve_id} - An error occurred: {_safe_error(req_err)}")
+        click.echo(f"An error occurred: {_safe_error(req_err)}")
     except ValueError as val_err:
-        logger.error(f"{cve_id} - Error processing the response: {val_err}")
-        click.echo(f"Error processing the response: {val_err}")
+        logger.error(f"{cve_id} - Error processing the response: {_safe_error(val_err)}")
+        click.echo(f"Error processing the response: {_safe_error(val_err)}")
 
     return {"epss": None, "percentile": None}
+
+
+def _extract_cpe(source):
+    """
+    Pull the first cpeMatch criteria out of an NVD-shaped configurations list.
+
+    NVD records may carry an empty configurations list, so the usual
+    [0]-chaining can raise; the placeholder keeps such CVEs on the row
+    instead of losing them.
+    """
+    try:
+        return (source.get("configurations", [{}])[0]
+                .get("nodes", [{}])[0]
+                .get("cpeMatch", [{}])[0]
+                .get("criteria", 'cpe:2.3:::::::::::'))
+    except (AttributeError, IndexError, TypeError):
+        return 'cpe:2.3:::::::::::'
 
 
 # Check NIST NVD for the CVE
@@ -140,68 +265,89 @@ def nist_check(cve_id, api_key, cvss_version):
     """
     Function collects NVD Data
     """
+    status = "ok"
     try:
         nvd_key = api_key or os.getenv('NIST_API')
         nvd_url = NIST_BASE_URL + f"?cveId={cve_id}"
         headers = {'apiKey': nvd_key} if nvd_key else {}
 
-        nvd_response = requests.get(nvd_url, headers=headers)
+        nvd_response = _http_get(nvd_url, headers=headers)
         nvd_response.raise_for_status()
 
         response_data = nvd_response.json()
-        if response_data.get("totalResults") > 0:
-            for unique_cve in response_data.get("vulnerabilities"):
-                cisa_kev = unique_cve.get("cve").get("cisaExploitAdd", False)
-                exploit_maturity_attacked = False
+        if response_data.get("totalResults", 0) > 0:
+            for unique_cve in response_data.get("vulnerabilities", []):
+                cve_data = unique_cve.get("cve", {})
+                cisa_kev = cve_data.get("cisaExploitAdd", False)
                 ransomware = ''
                 if cisa_kev:
-                    kev_entry = _get_kev_catalog().get(cve_id)
-                    if kev_entry:
-                        ransomware = str(kev_entry.get('knownRansomwareCampaignUse')).upper()
+                    # A catalog failure may only lose the ransomware detail;
+                    # the CVE stays KEV-listed (P1+) with whatever CVSS it has
+                    try:
+                        kev_entry = _get_kev_catalog().get(cve_id)
+                        if kev_entry:
+                            ransomware = str(kev_entry.get('knownRansomwareCampaignUse')).upper()
+                    except Exception as catalog_err:
+                        logger.warning(f"{cve_id} - KEV catalog lookup failed: {_safe_error(catalog_err)}")
 
-                cpe = unique_cve.get("cve").get("configurations", [{}])[0].get("nodes", [{}])[0].get("cpeMatch", [{}])[0].get("criteria", 'cpe:2.3:::::::::::')
+                cpe = _extract_cpe(cve_data)
 
-                versions = ["cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]
-
-                if cvss_version == 4:
-                    versions = ["cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]
-
-                metrics = unique_cve.get("cve").get("metrics", {})
-
-                for version in versions:
-                    if version in metrics:
-                        for metric in metrics[version]:
-                            if cvss_version == 4:
-                                if "/E:A/" in metric.get("cvssData", {}).get("vectorString", ""):
-                                    exploit_maturity_attacked = True
-                            return {
-                                "cvss_version": version.replace("cvssMetric", "CVSS "),
-                                "cvss_baseScore": float(metric.get("cvssData", {}).get("baseScore", 0)),
-                                "cvss_severity": metric.get("cvssData", {}).get("baseSeverity", ""),
-                                "cisa_kev": cisa_kev,
-                                "exploit_maturity_attacked": exploit_maturity_attacked,
-                                "ransomware": ransomware,
-                                "cpe": cpe,
-                                "vector": metric.get("cvssData", {}).get("vectorString", "")
-                            }
-
-                if unique_cve.get("cve").get("vulnStatus") == "Awaiting Analysis":
-                    click.echo(f"{cve_id:<18}Awaiting NVD Analysis")
-                    logger.info(f"{cve_id} - Awaiting NVD Analysis")
+                selected = select_cvss(cve_data.get("metrics", {}), cvss_version)
+                if selected:
                     return {
+                        "status": "ok",
+                        "cvss_version": selected["key"].replace("cvssMetric", "CVSS "),
+                        "cvss_baseScore": selected["score"],
+                        "cvss_severity": selected["severity"],
+                        "cisa_kev": cisa_kev,
+                        "exploit_maturity_attacked": is_attacked(selected, cvss_version),
+                        "ransomware": ransomware,
+                        "cpe": cpe,
+                        "vector": selected["vector"]
+                    }
+
+                # A KEV-listed CVE can appear before NVD scores it; keep the flag
+                # so the worker can still mark it Priority 1+.
+                if cisa_kev:
+                    return {
+                        "status": "ok",
                         "cvss_version": "",
                         "cvss_baseScore": "",
                         "cvss_severity": "",
-                        "cisa_kev": "",
-                        "exploit_maturity_attacked": "",
-                        "ransomware": "",
-                        "cpe": "",
+                        "cisa_kev": cisa_kev,
+                        "exploit_maturity_attacked": False,
+                        "ransomware": ransomware,
+                        "cpe": cpe,
                         "vector": ""
                     }
+
+                # A record with no usable CVSS is never "ok": NVD states that
+                # it is still working on the record, or has no score at all.
+                vuln_status = cve_data.get("vulnStatus")
+                if vuln_status in ("Received", "Awaiting Analysis", "Undergoing Analysis"):
+                    click.echo(f"{cve_id:<18}Awaiting NVD Analysis")
+                    logger.info(f"{cve_id} - Awaiting NVD Analysis")
+                    status = "awaiting analysis"
+                else:
+                    click.echo(f"{cve_id:<18}No CVSS score in NIST NVD.")
+                    logger.info(f"{cve_id} - No CVSS score in NIST NVD.")
+                    status = "no score"
+                return {
+                    "status": status,
+                    "cvss_version": "",
+                    "cvss_baseScore": "",
+                    "cvss_severity": "",
+                    "cisa_kev": "",
+                    "exploit_maturity_attacked": "",
+                    "ransomware": "",
+                    "cpe": "",
+                    "vector": ""
+                }
         else:
             click.echo(f"{cve_id:<18}Not Found in NIST NVD.")
             logger.warning(f"{cve_id} - Not Found in NIST NVD.")
             return {
+                "status": "not found",
                 "cvss_version": "",
                 "cvss_baseScore": "",
                 "cvss_severity": "",
@@ -211,23 +357,39 @@ def nist_check(cve_id, api_key, cvss_version):
                 "cpe": "",
                 "vector": ""
             }
-    except requests.exceptions.HTTPError:
-        click.echo(f"{cve_id:<18}HTTP error occurred, check CVE ID or API Key")
-        logger.error(f"{cve_id} - HTTP error occurred, check CVE ID or API Key")
+    except requests.exceptions.HTTPError as http_err:
+        status_code = getattr(getattr(http_err, "response", None), "status_code", None)
+        if status_code in (403, 429):
+            click.echo(f"{cve_id:<18}Rate limited by NIST NVD, a free API key may help")
+            logger.error(f"{cve_id} - Rate limited by NIST NVD")
+            status = "rate limited"
+        elif status_code in (401, 404):
+            click.echo(f"{cve_id:<18}HTTP error occurred, check CVE ID or API Key")
+            logger.error(f"{cve_id} - HTTP error occurred, check CVE ID or API Key")
+            status = "not found" if status_code == 404 else "error"
+        else:
+            click.echo(f"{cve_id:<18}HTTP error occurred")
+            logger.error(f"{cve_id} - HTTP error occurred: {_safe_error(http_err)}")
+            status = "error"
     except requests.exceptions.ConnectionError:
         click.echo("Unable to connect to NIST NVD, check your Internet connection or try again")
         logger.error(f"{cve_id} - Unable to connect to NIST NVD, check your Internet connection or try again")
+        status = "error"
     except requests.exceptions.Timeout:
         click.echo("The request to NIST NVD timed out")
         logger.error(f"{cve_id} - The request to NIST NVD timed out")
+        status = "error"
     except requests.exceptions.RequestException as req_err:
-        click.echo(f"An error occurred: {req_err}")
-        logger.error(f"{cve_id} - An error occurred: {req_err}")
+        click.echo(f"An error occurred: {_safe_error(req_err)}")
+        logger.error(f"{cve_id} - An error occurred: {_safe_error(req_err)}")
+        status = "error"
     except ValueError as val_err:
-        click.echo(f"Error processing the response: {val_err}")
-        logger.error(f"{cve_id} - Error processing the response: {val_err}")
+        click.echo(f"Error processing the response: {_safe_error(val_err)}")
+        logger.error(f"{cve_id} - Error processing the response: {_safe_error(val_err)}")
+        status = "error"
 
     return {
+        "status": status,
         "cvss_version": "",
         "cvss_baseScore": "",
         "cvss_severity": "",
@@ -244,12 +406,14 @@ def vulncheck_check(cve_id, api_key, kev_check, cvss_version):
     """
     Function collects VulnCheck NVD2 Data
     """
+    status = "ok"
     try:
         vulncheck_key = api_key or os.getenv('VULNCHECK_API')
         if not vulncheck_key:
             click.echo("VulnCheck requires an API key")
             logger.error("VulnCheck requires an API key")
             return {
+                "status": "error",
                 "cvss_version": "",
                 "cvss_baseScore": "",
                 "cvss_severity": "",
@@ -264,16 +428,23 @@ def vulncheck_check(cve_id, api_key, kev_check, cvss_version):
         header = {"accept": "application/json"}
         params = {"token": vulncheck_key}
 
-        vulncheck_response = requests.get(vulncheck_url, headers=header, params=params)
+        # 401/403 from VulnCheck means a bad key, not a busy server: do not retry it
+        vulncheck_response = _http_get(vulncheck_url, headers=header, params=params,
+                                       retry_statuses=(429, 500, 502, 503, 504))
         vulncheck_response.raise_for_status()
 
         response_data = vulncheck_response.json()
         if response_data.get("_meta", {}).get("total_documents", 0) > 0:
-            kev_catalog = _get_kev_catalog()
+            # A catalog failure may only lose the ransomware detail, not the
+            # KEV flag VulnCheck itself reports per document
+            try:
+                kev_catalog = _get_kev_catalog()
+            except Exception as catalog_err:
+                logger.warning(f"{cve_id} - KEV catalog lookup failed: {_safe_error(catalog_err)}")
+                kev_catalog = {}
 
             for unique_cve in response_data.get("data", []):
                 vc_kev = False
-                exploit_maturity_attacked = False
                 vc_used_by_ransomware = ''
                 if kev_check:
                     vc_kev, vc_used_by_ransomware = vulncheck_kev(unique_cve.get('id'), api_key)
@@ -283,49 +454,62 @@ def vulncheck_check(cve_id, api_key, kev_check, cvss_version):
                     if kev_entry:
                         vc_used_by_ransomware = str(kev_entry.get('knownRansomwareCampaignUse')).upper()
 
-                cpe = unique_cve.get("configurations", [{}])[0].get("nodes", [{}])[0].get("cpeMatch", [{}])[0].get("criteria", 'cpe:2.3:::::::::::')
+                cpe = _extract_cpe(unique_cve)
 
-                versions = ["cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]
-
-                if cvss_version == 4:
-                    versions = ["cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]
-
-                metrics = unique_cve.get("metrics", {})
-
-                for version in versions:
-                    if version in metrics:
-                        for metric in metrics[version]:
-                            if cvss_version == 4:
-                                if "/E:A/" in metric.get("cvssData", {}).get("vectorString", ""):
-                                    exploit_maturity_attacked = True
-                            return {
-                                "cvss_version": version.replace("cvssMetric", "CVSS "),
-                                "cvss_baseScore": float(metric.get("cvssData", {}).get("baseScore", 0)),
-                                "cvss_severity": metric.get("cvssData", {}).get("baseSeverity", ""),
-                                "cisa_kev": vc_kev,
-                                "exploit_maturity_attacked": exploit_maturity_attacked,
-                                "ransomware": vc_used_by_ransomware,
-                                "cpe": cpe,
-                                "vector": metric.get("cvssData", {}).get("vectorString", "")
-                            }
-
-                if unique_cve.get("vulnStatus") == "Awaiting Analysis":
-                    click.echo(f"{cve_id:<18}NIST Status: {unique_cve.get('vulnStatus')}")
-                    logger.info(f"{cve_id} - NIST Status: {unique_cve.get('vulnStatus')}")
+                selected = select_cvss(unique_cve.get("metrics", {}), cvss_version)
+                if selected:
                     return {
+                        "status": "ok",
+                        "cvss_version": selected["key"].replace("cvssMetric", "CVSS "),
+                        "cvss_baseScore": selected["score"],
+                        "cvss_severity": selected["severity"],
+                        "cisa_kev": vc_kev,
+                        "exploit_maturity_attacked": is_attacked(selected, cvss_version),
+                        "ransomware": vc_used_by_ransomware,
+                        "cpe": cpe,
+                        "vector": selected["vector"]
+                    }
+
+                # Keep the KEV flag even before VulnCheck has a score for the CVE
+                if vc_kev:
+                    return {
+                        "status": "ok",
                         "cvss_version": "",
                         "cvss_baseScore": "",
                         "cvss_severity": "",
-                        "cisa_kev": "",
-                        "exploit_maturity_attacked": "",
-                        "ransomware": "",
-                        "cpe": "",
+                        "cisa_kev": vc_kev,
+                        "exploit_maturity_attacked": False,
+                        "ransomware": vc_used_by_ransomware,
+                        "cpe": cpe,
                         "vector": ""
                     }
+
+                # A record with no usable CVSS is never "ok"
+                vuln_status = unique_cve.get("vulnStatus")
+                if vuln_status in ("Received", "Awaiting Analysis", "Undergoing Analysis"):
+                    click.echo(f"{cve_id:<18}NIST Status: {vuln_status}")
+                    logger.info(f"{cve_id} - NIST Status: {vuln_status}")
+                    status = "awaiting analysis"
+                else:
+                    click.echo(f"{cve_id:<18}No CVSS score in VulnCheck.")
+                    logger.info(f"{cve_id} - No CVSS score in VulnCheck.")
+                    status = "no score"
+                return {
+                    "status": status,
+                    "cvss_version": "",
+                    "cvss_baseScore": "",
+                    "cvss_severity": "",
+                    "cisa_kev": "",
+                    "exploit_maturity_attacked": "",
+                    "ransomware": "",
+                    "cpe": "",
+                    "vector": ""
+                }
         else:
             click.echo(f"{cve_id:<18}Not Found in VulnCheck.")
             logger.warning(f"{cve_id} - Not Found in VulnCheck.")
             return {
+                "status": "not found",
                 "cvss_version": "",
                 "cvss_baseScore": "",
                 "cvss_severity": "",
@@ -335,23 +519,43 @@ def vulncheck_check(cve_id, api_key, kev_check, cvss_version):
                 "cpe": "",
                 "vector": ""
             }
-    except requests.exceptions.HTTPError:
-        click.echo(f"{cve_id:<18}HTTP error occurred, check CVE ID or API Key")
-        logger.error(f"{cve_id} - HTTP error occurred, check CVE ID or API Key")
+    except requests.exceptions.HTTPError as http_err:
+        status_code = getattr(getattr(http_err, "response", None), "status_code", None)
+        if status_code == 429:
+            click.echo(f"{cve_id:<18}Rate limited by VulnCheck")
+            logger.error(f"{cve_id} - Rate limited by VulnCheck")
+            status = "rate limited"
+        elif status_code in (401, 403):
+            click.echo(f"{cve_id:<18}HTTP error occurred, check CVE ID or API Key")
+            logger.error(f"{cve_id} - HTTP error occurred, check CVE ID or API Key")
+            status = "error"
+        elif status_code == 404:
+            click.echo(f"{cve_id:<18}HTTP error occurred, check CVE ID or API Key")
+            logger.error(f"{cve_id} - HTTP error occurred, check CVE ID or API Key")
+            status = "not found"
+        else:
+            click.echo(f"{cve_id:<18}HTTP error occurred")
+            logger.error(f"{cve_id} - HTTP error occurred: {_safe_error(http_err)}")
+            status = "error"
     except requests.exceptions.ConnectionError:
         click.echo("Unable to connect to VulnCheck, check your Internet connection or try again")
         logger.error(f"{cve_id} - Unable to connect to VulnCheck, check your Internet connection or try again")
+        status = "error"
     except requests.exceptions.Timeout:
         click.echo("The request to VulnCheck timed out")
         logger.error(f"{cve_id} - The request to VulnCheck timed out")
+        status = "error"
     except requests.exceptions.RequestException as req_err:
-        click.echo(f"An error occurred: {req_err}")
-        logger.error(f"{cve_id} - An error occurred: {req_err}")
+        click.echo(f"An error occurred: {_safe_error(req_err)}")
+        logger.error(f"{cve_id} - An error occurred: {_safe_error(req_err)}")
+        status = "error"
     except ValueError as val_err:
-        click.echo(f"Error processing the response: {val_err}")
-        logger.error(f"{cve_id} - Error processing the response: {val_err}")
+        click.echo(f"Error processing the response: {_safe_error(val_err)}")
+        logger.error(f"{cve_id} - Error processing the response: {_safe_error(val_err)}")
+        status = "error"
 
     return {
+        "status": status,
         "cvss_version": "",
         "cvss_baseScore": "",
         "cvss_severity": "",
@@ -385,7 +589,8 @@ def vulncheck_kev(cve_id, api_key):
 
         # Check if API has been provided
         if vulncheck_key:
-            vulncheck_response = requests.get(vulncheck_url, headers=header, params=params).json()
+            vulncheck_response = _http_get(vulncheck_url, headers=header, params=params,
+                                           retry_statuses=(429, 500, 502, 503, 504)).json()
 
             if vulncheck_response.get('data'):
                 vc_exploited = True
@@ -418,15 +623,42 @@ def _cvelist_path_for_cve(cve_id):
         return None, None
 
 
-def cvelist_check(cve_id, local_base_path=None):
+# cvelistV5 metric keys mapped to their NVD 2.0 metric list names
+_CVELIST_CVSS_KEYS = {
+    "cvssV4_0": "cvssMetricV40",
+    "cvssV3_1": "cvssMetricV31",
+    "cvssV3_0": "cvssMetricV30",
+    "cvssV2_0": "cvssMetricV2",
+}
+
+
+def _cvelist_metrics_to_nvd(metrics):
+    """
+    Convert cvelistV5 metric objects to the NVD 2.0 "metrics" shape so the
+    shared selection rules in scoring.select_cvss apply to this source too.
+    """
+    nvd_metrics = {}
+    for metric in metrics or []:
+        if not isinstance(metric, dict):
+            continue
+        for cvss_key, metric_key in _CVELIST_CVSS_KEYS.items():
+            if isinstance(metric.get(cvss_key), dict):
+                nvd_metrics.setdefault(metric_key, []).append({"cvssData": metric[cvss_key]})
+                break
+    return nvd_metrics
+
+
+def cvelist_check(cve_id, local_base_path=None, cvss_version=3):
     """
     Fetch minimal fields from CVEProject/cvelistV5 JSON (CVE JSON 5.x).
     Supports online raw fetch or local mirror lookup.
     """
+    status = "ok"
     try:
         year, block = _cvelist_path_for_cve(cve_id)
         if not year:
             return {
+                "status": "error",
                 "cvss_version": "",
                 "cvss_baseScore": "",
                 "cvss_severity": "",
@@ -440,7 +672,10 @@ def cvelist_check(cve_id, local_base_path=None):
         if local_base_path:
             file_path = os.path.join(local_base_path, 'cves', year, f"{block}", f"CVE-{year}-{cve_id.split('-')[2]}.json")
             if not os.path.exists(file_path):
+                click.echo(f"{cve_id:<18}Not Found in CVE List V5.")
+                logger.warning(f"{cve_id} - Not Found in CVE List V5.")
                 return {
+                    "status": "not found",
                     "cvss_version": "",
                     "cvss_baseScore": "",
                     "cvss_severity": "",
@@ -454,11 +689,12 @@ def cvelist_check(cve_id, local_base_path=None):
                 data = json.load(f)
         else:
             url = f"{CVELIST_RAW_BASE}/{year}/{block}/CVE-{year}-{cve_id.split('-')[2]}.json"
-            resp = requests.get(url)
+            resp = _http_get(url)
             if resp.status_code != 200:
                 click.echo(f"{cve_id:<18}Not Found in CVE List V5.")
                 logger.warning(f"{cve_id} - Not Found in CVE List V5.")
                 return {
+                    "status": "not found",
                     "cvss_version": "",
                     "cvss_baseScore": "",
                     "cvss_severity": "",
@@ -473,24 +709,31 @@ def cvelist_check(cve_id, local_base_path=None):
         # Extract minimal fields from JSON 5.x containers
         containers = data.get('containers', {})
 
-        # CNA metrics (cvssData) can be under metrics with version-specific keys or unified in JSON 5; handle common cases
-        metrics = containers.get('cna', {}).get('metrics', [])
-        cvss_version = ""
-        cvss_score = ""
-        cvss_severity = ""
-        vector = ""
-        for metric in metrics:
-            # JSON 5.x may have a 'cvssV3_1', 'cvssV4_0', or 'cvssV2_0' object
-            for key in ['cvssV4_0', 'cvssV3_1', 'cvssV3_0', 'cvssV2_0']:
-                if key in metric:
-                    m = metric[key]
-                    cvss_version = key.replace('_', ' ').upper().replace('CVSS', 'CVSS ')
-                    cvss_score = float(m.get('baseScore', 0)) if isinstance(m.get('baseScore', 0), (int, float)) else 0
-                    cvss_severity = m.get('baseSeverity', '')
-                    vector = m.get('vectorString', '')
-                    break
-            if cvss_version:
-                break
+        # CVSS: the CNA container first; when it carries no CVSS at all, fall
+        # back to the metrics inside the ADP containers.
+        nvd_metrics = _cvelist_metrics_to_nvd(containers.get('cna', {}).get('metrics', []))
+        adp = containers.get('adp', [])
+        if not nvd_metrics:
+            for entry in adp:
+                if not isinstance(entry, dict):
+                    continue
+                for metric_key, entries in _cvelist_metrics_to_nvd(entry.get('metrics', [])).items():
+                    nvd_metrics.setdefault(metric_key, []).extend(entries)
+
+        selected = select_cvss(nvd_metrics, cvss_version)
+        if selected:
+            cvss_display = selected["key"].replace("cvssMetric", "CVSS ")
+            cvss_score = selected["score"]
+            cvss_severity = selected["severity"]
+            vector = selected["vector"]
+            attacked = is_attacked(selected, cvss_version)
+        else:
+            # A missing score stays missing (""), it is not zero
+            cvss_display = ""
+            cvss_score = ""
+            cvss_severity = ""
+            vector = ""
+            attacked = False
 
         # CPE-like affected; JSON5 uses affected products; we try to synthesize a CPE-ish string from vendor/product where possible
         affected = containers.get('cna', {}).get('affected', [])
@@ -502,30 +745,43 @@ def cvelist_check(cve_id, local_base_path=None):
             product = (a0.get('product', '') or '').lower()
         cpe = f"cpe:2.3::{vendor}:{product}::::::::"  # placeholder consistent with existing code
 
-        # ADP CISA: KEV and possible SSVC; we set cisa_kev when present
+        # ADP CISA: KEV and possible SSVC; we set cisa_kev when present.
+        # "other" may be absent entirely, so never chain .get on a default string.
         cisa_kev = False
-        adp = containers.get('adp', [])
         for entry in adp:
+            if not isinstance(entry, dict):
+                continue
             for metric in entry.get('metrics', []):
-                if metric.get('other', '').get('type', '') == 'kev':
+                other = metric.get('other') if isinstance(metric, dict) else None
+                if isinstance(other, dict) and other.get('type') == 'kev':
                     cisa_kev = True
                     # Some records embed ssvc decision tree; we do not consume it yet
                     break
+            if cisa_kev:
+                break
 
-        # No explicit exploit maturity in JSON; return False; ransomware unknown
+        if not selected and not cisa_kev:
+            # A record found without any usable CVSS is never "ok"; KEV-listed
+            # records keep "ok" because they are Priority 1+ regardless
+            status = "no score"
+            click.echo(f"{cve_id:<18}No CVSS score in CVE List V5.")
+            logger.info(f"{cve_id} - No CVSS score in CVE List V5.")
+
         return {
-            "cvss_version": cvss_version,
-            "cvss_baseScore": cvss_score if cvss_score != "" else 0,
+            "status": status,
+            "cvss_version": cvss_display,
+            "cvss_baseScore": cvss_score,
             "cvss_severity": cvss_severity,
             "cisa_kev": cisa_kev,
-            "exploit_maturity_attacked": False,
+            "exploit_maturity_attacked": attacked,
             "ransomware": '',
             "cpe": cpe,
             "vector": vector
         }
     except Exception as e:
-        logger.error(f"{cve_id} - Error processing cvelistV5: {e}")
+        logger.error(f"{cve_id} - Error processing cvelistV5: {_safe_error(e)}")
         return {
+            "status": "error",
             "cvss_version": "",
             "cvss_baseScore": "",
             "cvss_severity": "",
@@ -565,8 +821,8 @@ def parse_cpe(cpe_str):
     parts = cpe_str.split(':')
 
     # Extracting vendor, product, and version
-    vendor = parts[3] if len(parts) > 2 else None
-    product = parts[4] if len(parts) > 3 else None
+    vendor = parts[3] if len(parts) > 3 else None
+    product = parts[4] if len(parts) > 4 else None
 
     return vendor, product
 
@@ -584,10 +840,17 @@ def truncate_string(input_string, max_length):
 
 # Function manages the outputs
 def print_and_write(working_file, cve_id, priority, epss, epss_percentile, cvss_base_score, cvss_version, cvss_severity, kev, ransomware,
-                    exploited, source, verbose, cpe, vector, no_color):
+                    exploited, source, verbose, cpe, vector, no_color, status="", reason=""):
     color_priority = colored_print(priority)
-    vendor, product = parse_cpe(cpe)
-    
+    vendor, product = parse_cpe(cpe or "")
+    vendor = vendor or ""
+    product = product or ""
+
+    # Missing values must not raise: None prints as N/A on the console and
+    # stays empty in the CSV.
+    epss_display = f"{epss}" if epss is not None else "N/A"
+    cvss_display = f"{cvss_base_score}" if cvss_base_score is not None else ""
+
     # Format percentile for display (4 decimal places, handle None)
     percentile_str = f"{epss_percentile:.4f}" if epss_percentile is not None else "N/A"
     percentile_display = percentile_str[:12]  # Limit to 12 chars to match column width
@@ -595,11 +858,11 @@ def print_and_write(working_file, cve_id, priority, epss, epss_percentile, cvss_
     if verbose:
         if no_color:
             click.echo(
-                f"{cve_id:<18}{color_priority:<22}{epss:<9}{percentile_display:<12}{cvss_base_score:<6}{cvss_version:<10}{cvss_severity:<10}"
+                f"{cve_id:<18}{color_priority:<22}{epss_display:<9}{percentile_display:<12}{cvss_display:<6}{cvss_version:<10}{cvss_severity:<10}"
                 f"{kev:<7}{ransomware:<12}{exploited:<11}{truncate_string(vendor, 15):<18}"
                 f"{truncate_string(product, 20):<23}{vector}")
         else:
-            click.echo(f"{cve_id:<18}{priority:<13}{epss:<9}{percentile_display:<12}{cvss_base_score:<6}{cvss_version:<10}{cvss_severity:<10}"
+            click.echo(f"{cve_id:<18}{priority:<13}{epss_display:<9}{percentile_display:<12}{cvss_display:<6}{cvss_version:<10}{cvss_severity:<10}"
                        f"{kev:<7}{ransomware:<12}{exploited:<11}{truncate_string(vendor, 15):<18}"
                        f"{truncate_string(product, 20):<23}{vector}")
     else:
@@ -608,9 +871,48 @@ def print_and_write(working_file, cve_id, priority, epss, epss_percentile, cvss_
         else:
             click.echo(f"{cve_id:<18}{priority:<13}")
     if working_file:
-        percentile_csv = epss_percentile if epss_percentile is not None else ""
-        working_file.write(f"{cve_id},{priority},{epss},{percentile_csv},{cvss_base_score},{cvss_version},{cvss_severity},"
-                           f"{kev},{ransomware},{exploited},{source},{cpe},{vendor},{product},{vector}\n")
+        row = [cve_id, priority,
+               "" if epss is None else epss,
+               "" if epss_percentile is None else epss_percentile,
+               "" if cvss_base_score is None else cvss_base_score,
+               cvss_version or "", cvss_severity or "", kev, ransomware or "", exploited, source,
+               _csv_safe_cell(cpe), _csv_safe_cell(vendor), _csv_safe_cell(product),
+               vector or "", status, reason]
+        # Vendor names can hold commas, so the csv module does the quoting;
+        # worker threads share one output file, hence the lock.
+        try:
+            with _csv_lock:
+                csv.writer(working_file, lineterminator="\n").writerow(row)
+        except Exception as csv_err:
+            # The console line above is this CVE's only line; a failed CSV
+            # write must not raise, or the worker would print a second one.
+            logger.error(f"{cve_id} - CSV write failed: {_safe_error(csv_err)}")
+
+
+# Display names for the priority codes returned by scoring.prioritize
+_PRIORITY_DISPLAY = {
+    "P1+": "Priority 1+",
+    "P1": "Priority 1",
+    "P2": "Priority 2",
+    "P3": "Priority 3",
+    "P4": "Priority 4",
+    "Unscored": "Unscored",
+}
+
+
+def _empty_cve_fields():
+    """The all-empty field set fetchers use when they have nothing to report."""
+    return {
+        "status": "error",
+        "cvss_version": "",
+        "cvss_baseScore": "",
+        "cvss_severity": "",
+        "cisa_kev": "",
+        "exploit_maturity_attacked": "",
+        "ransomware": "",
+        "cpe": "",
+        "vector": "",
+    }
 
 
 # Main function
@@ -618,100 +920,96 @@ def worker(cve_id, cvss_score, epss_score, verbose_print, sem, colored_output, c
            nvd_plus=None, vc_kev=None, results=None, use_cvelist=False, cvelist_path=None):
     """
     Main Function
+
+    Every valid CVE gets exactly one console line, one CSV row and one results
+    entry, even when the lookup fails: such rows carry priority "Unscored"
+    and a status/reason pair instead of being dropped silently.
     """
+    status = "error"
+    reason = ""
+    cve_result = _empty_cve_fields()
+    epss_result = {"epss": None, "percentile": None}
+    kev_source = 'CISA'
     try:
-        kev_source = 'CISA'
         if use_cvelist:
-            cve_result = cvelist_check(cve_id, cvelist_path)
-            exploited = cve_result.get('cisa_kev')
-            exploit_maturity_attacked = cve_result.get('exploit_maturity_attacked')
+            cve_result = cvelist_check(cve_id, cvelist_path, cvss_v)
             kev_source = 'CVE LIST V5'
         elif vc_kev:
             cve_result = vulncheck_check(cve_id, api, vc_kev, cvss_v)
-            # exploited = vulncheck_kev(cve_id, api)[0]
-            exploited = cve_result.get('cisa_kev')
-            exploit_maturity_attacked = cve_result.get('exploit_maturity_attacked')
             kev_source = 'VULNCHECK'
         elif nvd_plus:
             cve_result = vulncheck_check(cve_id, api, vc_kev, cvss_v)
-            exploited = cve_result.get("cisa_kev")
-            exploit_maturity_attacked = cve_result.get('exploit_maturity_attacked')
         else:
             if 'vulncheck' in str(api).lower():
                 click.echo("Wrong API Key provided (VulnCheck)")
-                exit()
+                raise ValueError("A VulnCheck API key was passed to the NVD path")
             cve_result = nist_check(cve_id, api, cvss_v)
-            exploited = cve_result.get("cisa_kev")
-            exploit_maturity_attacked = cve_result.get('exploit_maturity_attacked')
         epss_result = epss_check(cve_id)
 
-        try:
-            if exploited:
-                ransomware = cve_result.get('ransomware')
-                print_and_write(save_output, cve_id, 'Priority 1+', epss_result.get('epss'), epss_result.get('percentile'),
-                                cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                cve_result.get('cvss_severity'), 'TRUE', ransomware, exploit_maturity_attacked,
-                                kev_source, verbose_print, cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-            elif exploit_maturity_attacked:
-                ransomware = cve_result.get('ransomware')
-                print_and_write(save_output, cve_id, 'Priority 1+', epss_result.get('epss'), epss_result.get('percentile'),
-                                cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                cve_result.get('cvss_severity'), 'FALSE', ransomware, 'TRUE', kev_source,
-                                verbose_print, cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-            elif cve_result.get("cvss_baseScore") >= cvss_score:
-                if epss_result.get("epss") >= epss_score:
-                    print_and_write(save_output, cve_id, 'Priority 1', epss_result.get('epss'), epss_result.get('percentile'),
-                                    cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                    cve_result.get('cvss_severity'), '', '', '', kev_source, verbose_print,
-                                    cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-                else:
-                    print_and_write(save_output, cve_id, 'Priority 2', epss_result.get('epss'), epss_result.get('percentile'),
-                                    cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                    cve_result.get('cvss_severity'), '', '', '', kev_source, verbose_print,
-                                    cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-            else:
-                if epss_result.get("epss") >= epss_score:
-                    print_and_write(save_output, cve_id, 'Priority 3', epss_result.get('epss'), epss_result.get('percentile'),
-                                    cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                    cve_result.get('cvss_severity'), '', '', '', kev_source, verbose_print,
-                                    cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-                else:
-                    print_and_write(save_output, cve_id, 'Priority 4', epss_result.get('epss'), epss_result.get('percentile'),
-                                    cve_result.get('cvss_baseScore'), cve_result.get('cvss_version'),
-                                    cve_result.get('cvss_severity'), '', '', '', kev_source, verbose_print,
-                                    cve_result.get('cpe'), cve_result.get('vector'), colored_output)
-            if results is not None:
+        status = cve_result.get("status") or "ok"
+        exploited = bool(cve_result.get("cisa_kev"))
+        attacked = bool(cve_result.get("exploit_maturity_attacked"))
 
-                # Calculate priority based on the results
-                if exploited or exploit_maturity_attacked:
-                    priority = 'P1+'
-                elif cve_result.get("cvss_baseScore") >= cvss_score and epss_result.get("epss") >= epss_score:
-                    priority = 'P1'
-                elif cve_result.get("cvss_baseScore") >= cvss_score and epss_result.get("epss") < epss_score:
-                    priority = 'P2'
-                elif cve_result.get("cvss_baseScore") < cvss_score and epss_result.get("epss") >= epss_score:
-                    priority = 'P3'
-                else:
-                    priority = 'P4'
+        # Fetchers signal "no data" with empty strings; JSON wants null there
+        cvss_base = cve_result.get("cvss_baseScore")
+        if not isinstance(cvss_base, (int, float)) or isinstance(cvss_base, bool):
+            cvss_base = None
+        epss = epss_result.get("epss")
+        percentile = epss_result.get("percentile")
 
+        priority, reason = prioritize(exploited, attacked, cvss_base, epss, cvss_score, epss_score)
 
-                results.append({
-                    'cve_id': cve_id,
-                    'priority': priority,
-                    'epss': epss_result.get('epss'),
-                    'epss_percentile': epss_result.get('percentile'),
-                    'cvss_base_score': cve_result.get('cvss_baseScore'),
-                    'cvss_version': cve_result.get('cvss_version'),
-                    'cvss_severity': cve_result.get('cvss_severity'),
-                    'kev': 'TRUE' if exploited else 'FALSE',
-                    'kev_source': kev_source,
-                    'cpe': cve_result.get('cpe'),
-                    'vector': cve_result.get('vector')
-                })
-        except (TypeError, AttributeError):
-            pass
+        print_and_write(save_output, cve_id, _PRIORITY_DISPLAY.get(priority, priority), epss, percentile,
+                        cvss_base, cve_result.get('cvss_version'), cve_result.get('cvss_severity'),
+                        'TRUE' if exploited else 'FALSE', cve_result.get('ransomware'),
+                        'TRUE' if attacked else 'FALSE', kev_source, verbose_print,
+                        cve_result.get('cpe'), cve_result.get('vector'), colored_output,
+                        status=status, reason=reason)
+
+        if results is not None:
+            results.append({
+                'cve_id': cve_id,
+                'priority': priority,
+                'epss': epss,
+                'epss_percentile': percentile,
+                'cvss_base_score': cvss_base,
+                'cvss_version': cve_result.get('cvss_version'),
+                'cvss_severity': cve_result.get('cvss_severity'),
+                'kev': 'TRUE' if exploited else 'FALSE',
+                'kev_source': kev_source,
+                'cpe': cve_result.get('cpe'),
+                'vector': cve_result.get('vector'),
+                'status': status,
+                'reason': reason,
+            })
     except Exception as e:
-        logger.error(f"Error in worker thread for CVE {cve_id}: {e}")
+        # No silent loss: a crashed lookup still produces one row, marked as
+        # an error. The reason must not carry raw exception text: requests
+        # exception strings hold the URL, and VulnCheck URLs hold the API key.
+        logger.error(f"Error in worker thread for CVE {cve_id}: {_safe_error(e)}")
+        status = "error"
+        reason = f"Error: {_safe_error(e)}"
+        try:
+            print_and_write(save_output, cve_id, 'Unscored', None, None, None, '', '', 'FALSE', '', 'FALSE',
+                            kev_source, verbose_print, '', '', colored_output, status=status, reason=reason)
+        except Exception:
+            logger.error(f"Failed to write the output row for CVE {cve_id}")
+        if results is not None:
+            results.append({
+                'cve_id': cve_id,
+                'priority': 'Unscored',
+                'epss': None,
+                'epss_percentile': None,
+                'cvss_base_score': None,
+                'cvss_version': '',
+                'cvss_severity': '',
+                'kev': 'FALSE',
+                'kev_source': kev_source,
+                'cpe': '',
+                'vector': '',
+                'status': 'error',
+                'reason': reason,
+            })
     finally:
         sem.release()
 
@@ -745,6 +1043,23 @@ def is_valid_cve(cve_id):
     return re.match(r'^CVE-\d{4}-\d{4,}$', cve_id) is not None
 
 
+def normalize_cve_list(items):
+    """
+    Clean a raw list of CVE inputs: strip whitespace, drop blank items,
+    uppercase and dedupe while keeping the original order.
+    """
+    normalized = []
+    seen = set()
+    for item in items:
+        cve = str(item).strip().upper()
+        if not cve:
+            continue
+        if cve not in seen:
+            seen.add(cve)
+            normalized.append(cve)
+    return normalized
+
+
 def parse_report(file, report_type):
     cve_ids = set()
     if report_type == 'nessus':
@@ -759,10 +1074,10 @@ def parse_report(file, report_type):
             )
             return cve_ids
         except ET.ParseError as e:
-            click.echo(f"Error parsing XML file: {e}")
+            click.echo(f"Error parsing XML file: {_safe_error(e)}")
             return []
         except Exception as e:
-            click.echo(f"An error occurred: {e}")
+            click.echo(f"An error occurred: {_safe_error(e)}")
             return []
     elif report_type == 'openvas':
         try:
@@ -776,9 +1091,9 @@ def parse_report(file, report_type):
                         cve_ids.add(cve.strip())
             return list(cve_ids)
         except ET.ParseError as e:
-            print(f"Error parsing XML file: {e}")
+            print(f"Error parsing XML file: {_safe_error(e)}")
             return []
         except Exception as e:
-            print(f"An error occurred: {e}")
+            print(f"An error occurred: {_safe_error(e)}")
             return []
     return list(cve_ids)
