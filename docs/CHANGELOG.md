@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
+- The priority rules are in `scripts/scoring.py`: no network, no output, standard library only, so other programs can import them.
 - The HTML report shows N/A for missing CVSS and EPSS, heads the group "Unscored" (not "Priority Unscored"), and shows the scored and unscored counts.
 - `prioritize` reasons show EPSS as a percentage (for example "CVSS 9.8 meets 6.0, but EPSS 3.1% is below 20%").
 

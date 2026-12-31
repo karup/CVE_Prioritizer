@@ -1,5 +1,11 @@
 # CVE Prioritizer
 
+> This is a fork of [TURROKS/CVE_Prioritizer](https://github.com/TURROKS/CVE_Prioritizer) by Mario Rojas.
+> Its priority levels are the same. It adds the fixes listed under "Unreleased" in the
+> [changelog](docs/CHANGELOG.md), some of them offered to the original as pull requests, and keeps the
+> priority rules in [scripts/scoring.py](scripts/scoring.py), which
+> [cveque-lib](https://github.com/karup/cveque-lib) uses. For the original tool, go to the original.
+
 CVE Prioritizer is a powerful tool that helps you prioritize vulnerability patching by combining
 [CVSS](https://nvd.nist.gov/vuln-metrics/cvss#), [EPSS](https://www.first.org/epss/data_stats),
 CISA's [Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) and VulnCheck's community resources (
